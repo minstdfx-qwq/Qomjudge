@@ -58,6 +58,12 @@ class TeamStore:
                 CREATE UNIQUE INDEX IF NOT EXISTS team_captain ON team_devices(team_id)
                     WHERE role='captain';
             """)
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(teams)")}
+            if "allow_member_submit" not in columns:
+                db.execute("ALTER TABLE teams ADD COLUMN allow_member_submit INTEGER NOT NULL DEFAULT 0")
+            if "member_submit_locked" not in columns:
+                db.execute("ALTER TABLE teams ADD COLUMN member_submit_locked INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def connect(self, *, immediate: bool = False):
@@ -75,6 +81,7 @@ class TeamStore:
     @staticmethod
     def _access(db, sid: str, contest_key: str, *, touch: bool = True):
         row = db.execute("""SELECT t.id, t.owner_sid, t.name, t.join_code, t.created_at,
+                    t.allow_member_submit, t.member_submit_locked,
                     d.role, d.id AS device_id, d.name AS device_name
                 FROM teams t JOIN team_devices d ON d.team_id=t.id
                 WHERE d.sid=? AND d.contest_key=?""", (sid, contest_key)).fetchone()
@@ -103,6 +110,27 @@ class TeamStore:
         if team is None:
             raise TeamError("只有队长可以管理队伍。", 403)
         return dict(team)
+
+    def remember_start(self, team_id):
+        # Persist QOJ's observed start, even when it has not opened any problems.
+        with self.connect() as db:
+            db.execute("UPDATE teams SET member_submit_locked=1 WHERE id=? AND member_submit_locked=0", (team_id,))
+
+    def set_member_submit(self, owner_sid, contest_key, team_id, enabled):
+        if not isinstance(enabled, bool):
+            raise TeamError("队员提交设置必须是布尔值。")
+        with self.connect(immediate=True) as db:
+            team = self._captain(db, owner_sid, contest_key)
+            if team["id"] != team_id:
+                raise TeamError("队伍已发生变化，请刷新后重试。", 409)
+            # Check the persistent run in the same transaction as the setting:
+            # another app process may have started the contest in the meantime.
+            has_runs = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone()
+            started = has_runs and db.execute("SELECT 1 FROM runs WHERE sid=? AND contest_key=? LIMIT 1",
+                                              (owner_sid, contest_key)).fetchone()
+            if started or team["member_submit_locked"]:
+                raise TeamError("比赛已开始，不能修改队员提交权限。", 409)
+            db.execute("UPDATE teams SET allow_member_submit=? WHERE id=?", (enabled, team_id))
 
     def create(self, sid: str, contest_key: str, name: str, device_name: str = "队长机"):
         name = _name(name, "队伍名称", 80)

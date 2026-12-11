@@ -120,6 +120,13 @@ with ExitStack() as fixtures, sync_playwright() as p:
     extra.locator('#team-join-button').click()
     expect(extra.locator('#team-error')).to_contain_text('3 台')
 
+    member_submit = captain.get_by_role('checkbox', name='允许队员机提交代码')
+    expect(member_submit).not_to_be_checked()
+    with captain.expect_response(url + '/api/team/settings') as saved:
+        member_submit.check()
+    assert saved.value.ok
+    expect(member_submit).to_be_checked()
+    expect(member_one.get_by_role('checkbox', name='允许队员机提交代码')).not_to_be_visible()
     captain.locator('[data-tab="participation"]').click()
     expect(captain.locator('#team-name')).not_to_be_visible()
     expect(captain.locator('#start-team-name')).to_have_text('队伍：Three-device browser team')
@@ -148,12 +155,24 @@ with ExitStack() as fixtures, sync_playwright() as p:
         expect(page.locator('#run-status')).to_have_text('比赛进行中', timeout=15000)
         page.locator('[data-tab="problems"]').click()
         expect(page.frame_locator('#statement-frame').locator('h1')).to_contain_text('A + B')
+        expect(page.locator('#statement-submit')).to_be_enabled()
         page.locator('[data-tab="printing"]').click()
         expect(page.locator('#prints-table')).to_contain_text('共享源码.cpp', timeout=15000)
         expect(page.locator('#print-upload-form')).not_to_be_visible()
         page.locator('[data-tab="scoreboard"]').click()
         expect(page.locator('#scoreboard-table')).to_contain_text('Three-device browser team')
         page.locator('[data-tab="printing"]').click()
+
+    member_two.locator('#submit-button').click()
+    member_two.locator('#source-code').fill('int main() { return 0; }')
+    with member_two.expect_response(url + '/api/submit') as submitted:
+        member_two.locator('#send-button').click()
+    assert submitted.value.status == 201
+    expect(member_two.locator('#submit-dialog')).not_to_be_visible()
+    expect(member_two.locator('[data-tab="submissions"]')).not_to_be_visible()
+    captain.locator('[data-tab="submissions"]').click()
+    captain.locator('#submissions-refresh').click()
+    expect(captain.locator('#submissions-table tr[data-submission-id]')).to_have_count(1)
 
     source_row = member_one.locator('#prints-table tr').filter(has_text='共享源码.cpp')
     with member_one.expect_popup() as popup_event:
@@ -176,6 +195,8 @@ with ExitStack() as fixtures, sync_playwright() as p:
     captain.locator('[data-tab="team"]').click()
     captain.reload(wait_until='networkidle')
     expect(captain.locator('#team-devices')).to_contain_text('Member one')
+    expect(member_submit).to_be_checked()
+    expect(member_submit).to_be_disabled()
     captain.screenshot(path=str(artifacts / 'team-captain.png'), full_page=True)
     if static_override:
         # Keep a response containing the old team's print names in flight while

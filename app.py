@@ -117,7 +117,9 @@ def create_app(contest_id=1802, demo=False, duration_minutes=None, data_dir=None
                 joint_check_account(rt, owner, binding['username'])
                 joint_vp.guard_mutation(team, start=True)
                 try:
-                    return authorize_entry(rt['client'], contest_id, binding['fingerprint'], binding['action'], binding['values'])
+                    snapshot = authorize_entry(rt['client'], contest_id, binding['fingerprint'], binding['action'], binding['values'])
+                    remember_team_start(team['id'], snapshot)
+                    return snapshot
                 finally:
                     invalidate_native()
 
@@ -151,6 +153,7 @@ def create_app(contest_id=1802, demo=False, duration_minutes=None, data_dir=None
             username = rt["client"].username
             snapshot = rt["client"].participation(contest_id, "vp")
             joint_check_account(rt, owner_sid, username)
+            remember_team_start(team_id, snapshot)
             return {**{key: snapshot.get(key) for key in ("status", "started_at", "ends_at", "message", "entry_uncertain")},
                     "authenticated": True, "username": username, "mode": snapshot.get("mode", "vp")}
 
@@ -173,6 +176,7 @@ def create_app(contest_id=1802, demo=False, duration_minutes=None, data_dir=None
                 snapshot = authorize_entry(rt["client"], contest_id, grant["fingerprint"],
                                            grant["action"], grant["values"])
                 joint_check_account(rt, owner_sid, grant["username"])
+                remember_team_start(team_id, snapshot)
                 if snapshot.get("entry_uncertain"):
                     rt["entry_notice"] = ("vp", grant["username"], snapshot.get("message", "请刷新核查参赛状态。"))
                 return snapshot
@@ -246,8 +250,9 @@ def create_app(contest_id=1802, demo=False, duration_minutes=None, data_dir=None
                 or re.fullmatch(r"/api/problems/\d+(?:/statement|/pdf/[a-f0-9]{24})?", request.path)
                 or re.fullmatch(r"/api/prints(?:/[a-f0-9]{32}/(?:view|download))?", request.path)
                 or request.path.startswith("/qoj/"))
-            if not common and not readable:
-                raise AppError("此设备只有查看权限；该操作须在队长机上进行。", 403)
+            submit = request.method == "POST" and request.path == "/api/submit" and member_submit_enabled()
+            if not common and not readable and not submit:
+                raise AppError("此设备没有执行该操作的权限。", 403)
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             origin = request.headers.get("Origin")
             if origin and origin != request.host_url.rstrip("/"):
@@ -324,6 +329,8 @@ def create_app(contest_id=1802, demo=False, duration_minutes=None, data_dir=None
                 if snapshot.get("mode", selected_mode) != selected_mode:
                     raise AppError("QOJ 返回了不同参赛模式的状态，请刷新连接。", 502)
                 snapshot["mode"] = selected_mode
+                if g.team and rt["client"].authenticated:
+                    remember_team_start(g.team["id"], snapshot, g.team)
                 entry_notice = rt.get("entry_notice")
                 if entry_notice and entry_notice[:2] == (selected_mode, rt["client"].username):
                     if snapshot.get("status") in {"scheduled", "running", "finished"}:
@@ -578,6 +585,24 @@ def create_app(contest_id=1802, demo=False, duration_minutes=None, data_dir=None
             return native_run()
         return store.current(g.owner_sid, contest_key)
 
+    def member_submit_enabled():
+        return g.role == "member" and bool(g.team["allow_member_submit"])
+
+    def remember_team_start(team_id, snapshot, team=None):
+        if snapshot.get("status") in {"running", "finished"} and not (team and team["member_submit_locked"]):
+            teams.remember_start(team_id)
+            if team:
+                team["member_submit_locked"] = True
+
+    def can_configure_member_submit(snapshot=None):
+        if g.role != "captain" or getattr(g, "cli", None) is not None:
+            return False
+        if g.team["member_submit_locked"] or store.current(g.owner_sid, contest_key):
+            return False
+        return demo or bool(g.runtime["client"].authenticated and snapshot
+                            and snapshot.get("status") in {"unregistered", "scheduled"}
+                            and not snapshot.get("entry_uncertain"))
+
     def public_team():
         team = g.team
         if not team:
@@ -589,6 +614,8 @@ def create_app(contest_id=1802, demo=False, duration_minutes=None, data_dir=None
                   "max_members": 2}
         if g.role == "captain" and getattr(g, "cli", None) is None:
             result["join_code"] = team["join_code"]
+        if g.role in {"captain", "member"}:
+            result["allow_member_submit"] = bool(team["allow_member_submit"])
         return result
 
     def active_run():
@@ -771,13 +798,16 @@ def create_app(contest_id=1802, demo=False, duration_minutes=None, data_dir=None
                            solved=own_row.get("solved"), penalty=own_row.get("penalty"),
                            problem_stats=own_row.get("problem_stats", {}))
             participant = {k: v for k, v in snapshot.items() if k not in {"contest", "scoreboard", "error_status", "external_submissions"}}
-            allowed = can_manage and snapshot.get("can_submit", False) and run is not None
+            accepting = bool(snapshot.get("can_submit") and run is not None)
             result = {"csrf_token": csrf_token, "demo": False, "server_time": snapshot.get("server_time") or time.time(),
                     "contest": contest if can_manage else {k: v for k, v in contest.items() if k != "attachments"},
                     "contest_error": rt["contest_error"], "user": {"authenticated": rt["client"].authenticated,
                     "username": rt["client"].username}, "run": run, "submissions": submissions if can_manage else [],
                     "scoreboard": board, "participation": participant, "poll_interval": 8, "team": public_team(),
-                    "permissions": {"manage": can_manage, "submit": allowed, "print": allowed, "view_content": visible}}
+                    "permissions": {"manage": can_manage, "submit": accepting and (can_manage or member_submit_enabled()),
+                                    "print": accepting and can_manage, "view_content": visible}}
+            if g.role == "captain" and getattr(g, "cli", None) is None:
+                result["permissions"]["configure_member_submit"] = can_configure_member_submit(snapshot)
             return display_scoreboard(result, snapshot)
         contest = load_contest() or {"id": contest_id, "title": f"QOJ Contest #{contest_id}",
                                    "duration_seconds": (duration_minutes or 300) * 60, "problems": []}
@@ -805,7 +835,11 @@ def create_app(contest_id=1802, demo=False, duration_minutes=None, data_dir=None
                                       "frozen_teams": sum(bool(row.get("frozen")) for row in board),
                                       "configured_minutes": freeze_minutes, "auto_unfreeze": True},
                 "poll_interval": 8, "team": public_team(),
-                "permissions": {"manage": can_manage, "submit": can_manage, "print": can_manage, "view_content": True}}
+                "permissions": {"manage": can_manage,
+                                "submit": can_manage or bool(member_submit_enabled() and run and run["status"] == "running"),
+                                "print": can_manage, "view_content": True}}
+        if g.role == "captain" and getattr(g, "cli", None) is None:
+            result["permissions"]["configure_member_submit"] = can_configure_member_submit()
         return display_scoreboard(result, {
             "mode": "vp", "username": rt["client"].username, "content_available": run is not None,
             "status": run["status"] if run else "unregistered", "ruleset": "ICPC", "scoreboard_source": "demo",
@@ -969,6 +1003,26 @@ def create_app(contest_id=1802, demo=False, duration_minutes=None, data_dir=None
         teams.rotate(session["sid"], contest_key)
         return rebound_state()
 
+    @app.post("/api/team/settings")
+    def update_team_settings():
+        if g.role != "captain":
+            raise TeamError("只有队长可以修改队员提交权限。", 403)
+        enabled = payload().get("allow_member_submit")
+        with g.runtime["client"].lock:
+            snapshot = None
+            if not demo:
+                if not g.runtime["client"].authenticated:
+                    raise TeamError("请先连接 QOJ 账号，以确认比赛尚未开始。", 401)
+                g.native_validation = True
+                snapshot = native_snapshot(force=True)
+                if not g.runtime["client"].authenticated or snapshot.get("error_status") == 401:
+                    raise TeamError("QOJ 登录已失效，请重新连接后修改队员提交权限。", 401)
+            if not can_configure_member_submit(snapshot):
+                raise TeamError("仅可在确认比赛尚未开始时修改队员提交权限。", 409)
+            teams.set_member_submit(session["sid"], contest_key, g.team["id"], enabled)
+            g.team["allow_member_submit"] = enabled
+            return jsonify(state())
+
     @app.post("/api/team/revoke")
     def revoke_device():
         teams.revoke(session["sid"], contest_key, payload().get("device_id"))
@@ -1063,6 +1117,8 @@ def create_app(contest_id=1802, demo=False, duration_minutes=None, data_dir=None
                 try:
                     entered = g.runtime["client"].enter(contest_id, selected,
                                                         selection={"action": body.get("action"), "values": selection})
+                    if entered and g.team:
+                        remember_team_start(g.team["id"], entered, g.team)
                     if entered and entered.get("entry_uncertain"):
                         g.runtime["entry_notice"] = (selected, g.runtime["client"].username,
                                                      entered.get("message") or "参赛请求已发出，但状态尚未确认；请刷新检查，勿重复开始。")
@@ -1134,7 +1190,16 @@ def create_app(contest_id=1802, demo=False, duration_minutes=None, data_dir=None
                                           "url": f"/api/problems/{problem_id}/pdf/{item['id']}"} for item in pdfs]
             visible["statement_format"] = "pdf" if pdf_only else "html"
             if g.role == "member":
-                visible.update(languages=[], submission_available=False, message="此设备为队员机，提交须在队长机进行。")
+                if member_submit_enabled():
+                    if demo:
+                        run = current_run()
+                        accepting = run and run["finished_at"] is None and time.time() < run["ends_at"]
+                    else:
+                        accepting = native_snapshot().get("can_submit") and native_run() is not None
+                else:
+                    accepting = False
+                if not accepting:
+                    visible.update(languages=[], submission_available=False, message="当前队员机未获准提交或比赛不在提交时段。")
             return jsonify({**visible,
                             "statement_url": f"/api/problems/{problem_id}/statement"})
 
@@ -1313,6 +1378,12 @@ def create_app(contest_id=1802, demo=False, duration_minutes=None, data_dir=None
                 if run["id"] != initial_run["id"]:
                     raise AppError("QOJ 账号或参赛场次在读取题目时发生变化，请刷新后重新提交。", 409)
                 find_problem(problem_id)
+            if g.role == "member":
+                # Fetching the form may take several seconds. Check persistent
+                # membership again before accepting a submission for the team.
+                team = teams.access(session["sid"], contest_key)
+                if not team or team["id"] != g.team["id"] or team["role"] != "member" or not team["allow_member_submit"]:
+                    raise TeamError("此设备的队员提交权限已失效。", 403)
             sub_id = store.add_submission(run, info, language)
             store.save_submission_payload(sub_id, source, filename)
             prepared = False

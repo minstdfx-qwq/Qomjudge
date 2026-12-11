@@ -17,13 +17,15 @@ const captain = computed(() => team.value?.role === 'captain');
 const member = computed(() => team.value?.role === 'member');
 const revoked = computed(() => team.value?.role === 'revoked');
 const busy = computed(() => !!activeAction.value || c.teamChanging || c.participationChanging || c.accountChanging);
+const memberSubmitEnabled = computed(() => team.value?.allow_member_submit === true);
+const canConfigureMemberSubmit = computed(() => captain.value && c.state?.permissions?.configure_member_submit === true);
 const joinCode = computed(() => captain.value && c.can('manage') ? team.value?.join_code || '' : '');
 const devices = computed(() => team.value && !revoked.value && Array.isArray(team.value.devices) ? team.value.devices : []);
 const roleLabel = computed(() => captain.value ? '队长' : member.value ? '队员' : '访问已撤销');
 const roleDescription = computed(() => captain.value
   ? '由你连接 QOJ、选择参赛模式、注册或开始比赛、提交代码，并上传队员需要阅读的打印文件。'
   : member.value
-    ? '代码提交、QOJ 账号和参赛操作由队长管理；开赛后可以查看比赛内容。'
+    ? (memberSubmitEnabled.value ? '队长已允许这台电脑在比赛期间代表本队提交代码。' : '开赛后可以查看题面、榜单和打印文件。代码提交由队长负责。')
     : '当前电脑无法继续读取比赛内容。离开队伍后可以重新加入。');
 
 watch(() => c.context, () => {
@@ -62,6 +64,23 @@ async function joinTeam() {
     await changeTeam('/api/team/join', { code: joinInput.value.trim(), device_name: joinDevice.value.trim() },
       '已加入队伍，当前电脑为队员模式。', 'join');
   } catch { /* The inline error is retained beside the forms. */ }
+}
+
+async function setMemberSubmit(event) {
+  const checkbox = event.currentTarget;
+  const enabled = checkbox.checked;
+  if (!busy.value && canConfigureMemberSubmit.value) {
+    try {
+      await changeTeam('/api/team/settings', { allow_member_submit: enabled },
+        enabled ? '已允许队员机在比赛期间提交代码。' : '已关闭队员机提交代码的权限。', 'member-submit');
+    } catch (error) {
+      if (error.status === 403 || error.status === 409) {
+        await c.refreshState(true);
+        teamError.value = error.message;
+      }
+    }
+  }
+  checkbox.checked = memberSubmitEnabled.value;
 }
 
 function confirmTeamAction(title, message, allowed, path, body, success, action, nextTab = 'team') {
@@ -124,7 +143,7 @@ async function copyCode() {
 <template>
   <section id="view-team" class="view" aria-label="队伍设置" :hidden="c.tab !== 'team'">
     <div class="section-heading"><h2>Team <span class="heading-note">队伍协作</span></h2></div>
-    <p class="panel-note">队长使用自己的 QOJ 账号管理参赛和提交代码；最多两台队员电脑通过邀请码加入，共享题面、榜单和虚拟打印。</p>
+    <p class="panel-note">队长使用自己的 QOJ 账号管理参赛。最多两台队员电脑可通过邀请码加入，共享题面、榜单和虚拟打印。</p>
     <div id="team-error" class="inline-error" role="alert" :hidden="!teamError">{{ teamError }}</div>
     <div id="team-solo" class="team-setup-grid" :hidden="!!team">
       <section id="team-create-panel" class="team-settings-card" :hidden="!c.can('manage')">
@@ -138,7 +157,7 @@ async function copyCode() {
         </form>
       </section>
       <section class="team-settings-card">
-        <h3>加入队伍</h3><p class="field-help">向队长获取邀请码。加入后，这台电脑仅用于查看题面、榜单和打印文件。</p>
+        <h3>加入队伍</h3><p class="field-help">向队长获取邀请码。若队长在赛前允许队员机提交，加入后也可在比赛期间代表本队提交代码。</p>
         <form id="team-join-form" @submit.prevent="joinTeam">
           <label for="team-join-input">邀请码</label>
           <input id="team-join-input" v-model="joinInput" type="text" maxlength="80" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="输入队长提供的邀请码" :disabled="busy" required>
@@ -160,6 +179,12 @@ async function copyCode() {
           <button id="team-code-rotate" type="button" class="button button-outline" :disabled="busy" @click="rotateCode">更换邀请码</button>
         </div>
         <p id="team-code-help" class="field-help">将邀请码提供给队员。更换后旧邀请码立即失效，已加入的电脑仍保持连接。</p>
+        <label class="participation-checkbox" for="team-allow-member-submit">
+          <input id="team-allow-member-submit" type="checkbox" :checked="memberSubmitEnabled" :disabled="busy || !canConfigureMemberSubmit"
+                 aria-describedby="team-member-submit-help" @change="setMemberSubmit">
+          <span>允许队员机提交代码</span>
+        </label>
+        <p id="team-member-submit-help" class="field-help">{{ !c.state?.demo && !c.state?.user?.authenticated ? '请先连接 QOJ，以确认比赛尚未开始。' : '赛前可更改。启用后，本队所有队员电脑都可以在比赛期间通过网页提交代码。' }}</p>
       </div>
       <div id="team-devices" class="table-scroll" :hidden="!team || revoked">
         <table v-if="team && !revoked" class="team-devices-table">

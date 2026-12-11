@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
@@ -88,7 +89,8 @@ class TeamsPrintingTests(unittest.TestCase):
         self.assertEqual(len(paired["submissions"]), 1)
         self.assertEqual(paired["team"]["role"], "captain")
         self.assertEqual(paired["team"]["max_members"], 2)
-        self.assertEqual(paired["permissions"], {"manage": True, "submit": True, "print": True, "view_content": True})
+        self.assertEqual(paired["permissions"], {"manage": True, "submit": True, "print": True, "view_content": True,
+                                                 "configure_member_submit": False})
         member = self.join(paired["team"]["join_code"])
         shared = self.state(member)
         self.assertEqual(shared["run"]["id"], initial["run"]["id"])
@@ -182,6 +184,74 @@ class TeamsPrintingTests(unittest.TestCase):
                                       headers={"Origin": "http://localhost"}).status_code, 403)
         self.assertEqual(self.state()["run"]["status"], "running")
         self.assertEqual(len(self.files()["files"]), 1)
+
+    def test_only_captain_can_enable_and_withdraw_member_submissions_before_start(self):
+        settings = "/api/team/settings"
+        enable = {"allow_member_submit": True}
+        self.assertEqual(self.post(settings, enable).status_code, 403)
+        member = self.paired()
+        initial = self.state()
+        self.assertFalse(initial["team"]["allow_member_submit"])
+        self.assertTrue(initial["permissions"]["configure_member_submit"])
+        self.assertFalse(self.state(member)["permissions"].get("configure_member_submit", False))
+        self.assertEqual(self.post(settings, enable, member).status_code, 403)
+        self.assertEqual(self.captain.post(settings, json=enable).status_code, 403)
+        for invalid in ({}, {"allow_member_submit": "false"}, {"allow_member_submit": 1}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.post(settings, invalid).status_code, 400)
+        for choice in (True, False):
+            updated = self.expect_ok(self.post(settings, {"allow_member_submit": choice}))
+            self.assertIs(updated["team"]["allow_member_submit"], choice)
+            waiting = self.state(member)
+            self.assertIs(waiting["team"]["allow_member_submit"], choice)
+            self.assertFalse(waiting["permissions"]["submit"])
+        self.start()
+        self.assertEqual(self.post(settings, enable).status_code, 409)
+        self.assertFalse(self.state(member)["permissions"]["submit"])
+
+    def test_enabled_member_can_submit_to_shared_run_without_management_or_printing(self):
+        member = self.paired()
+        settings = "/api/team/settings"
+        source = {"problem_id": 1, "language": "C++17", "filename": "main.cpp", "source": "int main() {}"}
+        self.expect_ok(self.post(settings, {"allow_member_submit": True}))
+        self.assertIn(self.post("/api/submit", source, member).status_code, (403, 409))
+        self.start()
+        permissions = self.state(member)["permissions"]
+        self.assertTrue(permissions["submit"])
+        self.assertFalse(permissions["manage"])
+        self.assertFalse(permissions["print"])
+        form = self.expect_ok(member.get("/api/problems/1"))
+        self.assertTrue(form["submission_available"])
+        self.assertIn("C++17", [language["value"] for language in form["languages"]])
+        self.assertEqual(member.post("/api/submit", json=source).status_code, 403)
+        submitted = self.expect_ok(self.post("/api/submit", source, member))["submission"]
+        self.assertEqual([entry["id"] for entry in self.state()["submissions"]], [submitted["id"]])
+        self.assertEqual(self.post(settings, {"allow_member_submit": False}).status_code, 409)
+        for path in ("/api/finish", "/api/prints", "/api/team/rotate", "/api/cli/token"):
+            with self.subTest(path=path):
+                self.assertEqual(self.post(path, client=member).status_code, 403)
+        self.expect_ok(self.post("/api/finish"))
+        self.assertFalse(self.state(member)["permissions"]["submit"])
+        self.assertIn(self.post("/api/submit", source, member).status_code, (403, 409))
+        self.assertEqual(self.post(settings, {"allow_member_submit": False}).status_code, 409)
+
+    def test_existing_team_migrates_with_member_submissions_disabled(self):
+        legacy_dir = self.data_dir / "legacy"
+        legacy_dir.mkdir()
+        with sqlite3.connect(legacy_dir / "vp.sqlite3") as db:
+            db.execute("""CREATE TABLE teams (
+                id TEXT PRIMARY KEY, owner_sid TEXT NOT NULL, contest_key TEXT NOT NULL,
+                name TEXT NOT NULL, join_code TEXT NOT NULL UNIQUE, created_at REAL NOT NULL,
+                UNIQUE(owner_sid, contest_key), UNIQUE(id, contest_key))""")
+            db.execute("INSERT INTO teams VALUES (?, ?, ?, ?, ?, ?)",
+                       ("legacy-team", "legacy-owner", "demo:1802", "Original team", "old-code", 1))
+        db.close()
+        upgraded = create_app(contest_id=1802, demo=True, data_dir=legacy_dir)
+        member = self.join("old-code", upgraded.test_client())
+        state = self.state(member)
+        self.assertEqual(state["team"]["name"], "Original team")
+        self.assertFalse(state["team"]["allow_member_submit"])
+        self.assertFalse(state["permissions"]["submit"])
 
     def test_rotating_join_code_invalidates_old_code(self):
         original = self.create_team()["team"]["join_code"]

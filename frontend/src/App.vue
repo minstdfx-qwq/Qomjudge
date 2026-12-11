@@ -51,7 +51,10 @@ const progress = computed(() => {
 const status = computed(() => ({ unregistered: '尚未参赛', scheduled: '等待开赛', running: '比赛进行中', finished: '比赛已结束', unavailable: '状态待确认' })[c.part.status] || '状态待确认');
 const teamNote = computed(() => {
   const team = c.state?.team;
-  return c.revoked ? '这台电脑的队伍访问权限已被撤销。请离开队伍后，使用队长提供的邀请码重新加入。' : team?.role === 'member' ? `${team.name || '当前队伍'} · 队员模式：${c.canRead ? '可查看题面、榜单和打印文件。' : '等待队长完成参赛，开赛后显示比赛内容。'}` : team ? `${team.name || '当前队伍'} · 队长电脑：管理参赛和代码提交。` : '';
+  if (c.revoked) return '这台电脑的队伍访问权限已被撤销。请离开队伍后，使用队长提供的邀请码重新加入。';
+  if (team?.role !== 'member') return '';
+  const access = c.canRead ? '可查看题面、榜单和打印文件。' : '等待队长完成参赛，开赛后显示比赛内容。';
+  return `${team.name || '当前队伍'} · 队员模式：${access}${c.running && c.can('submit') ? '也可代表本队提交代码。' : ''}`;
 });
 watchEffect(() => { document.title = `${title.value} · QOJ Contest`; });
 </script>

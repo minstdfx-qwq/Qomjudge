@@ -137,12 +137,17 @@ async function send() {
   const currentController = new AbortController(); submitController = currentController;
   const demo = c.state?.demo;
   try {
-    await c.api('/api/submit', { problem_id: Number(problemId.value), language: language.value, source: source.value, filename: filename.value || 'solution.txt' }, { signal: currentController.signal });
+    const result = await c.api('/api/submit', { problem_id: Number(problemId.value), language: language.value, source: source.value, filename: filename.value || 'solution.txt' }, { signal: currentController.signal });
     if (currentRequest !== submitRequest || context !== c.context || !allowed.value) return;
     sending.value = false;
     c.submitOpen = false;
-    c.navigate('submissions');
-    c.notify(demo ? '模拟提交已创建。' : '代码已提交，评测结果将自动更新。', 'success');
+    if (c.allowedTab('submissions')) {
+      c.navigate('submissions');
+      c.notify(demo ? '模拟提交已创建。' : '代码已提交，评测结果将自动更新。', 'success');
+    } else {
+      const id = result.submission?.id;
+      c.notify(`${demo ? '本队模拟提交' : '本队提交'}${id ? ` #${id}` : ''} 已创建，可由队长查看评测结果。`, 'success');
+    }
     await c.refreshState(true);
   } catch (cause) {
     if (currentRequest === submitRequest && context === c.context && cause.name !== 'AbortError') error.value = cause.message;
@@ -180,7 +185,7 @@ onBeforeUnmount(() => { saveDraft(); cancelRequests(); window.removeEventListene
         <input id="source-file" ref="fileInput" class="sr-only" type="file" accept=".cpp,.cc,.cxx,.c,.py,.java,.kt,.rs,.go,.pas,.txt,.js,.cs,.hs,.rb" :disabled="sending" @change="readFile">
         <div class="code-label"><label for="source-code">Source code <span>源代码</span></label><span id="source-size" class="muted small">{{ sizeLabel }}</span></div>
         <textarea id="source-code" v-model="source" class="code-input" :data-filename="filename" spellcheck="false" autocapitalize="off" autocomplete="off" rows="13" placeholder="// Paste your solution here…" :disabled="sending" required></textarea>
-        <div class="field-help">代码草稿仅保存在当前浏览器标签页。提交后可在 Submissions 中查看评测结果。</div>
+        <div class="field-help">代码草稿仅保存在当前浏览器标签页。{{ c.allowedTab('submissions') ? '提交后可在 Submissions 中查看评测结果。' : '本次提交计入本队，队长可查看评测结果。' }}</div>
         <div id="submit-error" class="inline-error" role="alert" :hidden="!error">{{ error }}</div>
       </div>
       <div class="modal-footer"><button type="button" class="button button-outline" data-close="submit-dialog" :disabled="sending" @click="close">取消</button><button id="send-button" type="submit" class="button button-success" :disabled="!canSend">{{ sending ? '正在提交…' : c.state?.demo ? '↑ 提交模拟评测' : '↑ 提交至 QOJ' }}</button></div>

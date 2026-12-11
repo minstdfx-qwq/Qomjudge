@@ -353,6 +353,69 @@ class NativeAPITests(unittest.TestCase):
         self.assertIn(response.status_code, (403, 409))
         self.assertFalse(any(call[0] == "submit" for call in self.upstream.calls))
 
+    def test_authorized_member_still_obeys_official_contest_submission_window(self):
+        member = self.member()
+        self.ok(self.post("/api/mode", {"mode": "official"}))
+        settings = {"allow_member_submit": True}
+        self.ok(self.post("/api/team/settings", settings))
+        self.assertFalse(self.state(member)["permissions"]["submit"])
+        self.upstream.set_status("official", "running")
+        source = {"problem_id": 1, "language": "C++17", "filename": "official.cpp", "source": "int main() {}"}
+        submission = self.ok(self.post("/api/submit", source, member))["submission"]
+        self.assertEqual(submission["qoj_id"], 1234)
+        self.upstream.snapshots["official"]["can_submit"] = False
+        self.assertFalse(self.state(member)["permissions"]["submit"])
+        denied = self.post("/api/submit", source, member)
+        self.assertIn(denied.status_code, (403, 409))
+        self.assertEqual(sum(call[0] == "submit" for call in self.upstream.calls), 1)
+        self.ok(self.post("/api/mode", {"mode": "vp"}))
+        self.assertEqual(self.post("/api/team/settings", {"allow_member_submit": False}).status_code, 409)
+
+    def test_settings_recheck_external_vp_start_without_an_intervening_state_request(self):
+        self.member()
+        before = self.state()
+        self.assertTrue(before["permissions"]["configure_member_submit"])
+        self.upstream.set_status("vp", "running")
+        denied = self.captain.post("/api/team/settings", json={"allow_member_submit": True},
+                                   headers={"X-CSRF-Token": before["csrf_token"]})
+        self.assertEqual(denied.status_code, 409)
+        self.assertFalse(self.state()["team"]["allow_member_submit"])
+
+    def test_member_submit_settings_require_connected_captain_and_confirmed_prestart(self):
+        self.upstream.authenticated = False
+        self.member()
+        settings = {"allow_member_submit": True}
+        self.assertFalse(self.state()["permissions"]["configure_member_submit"])
+        self.assertEqual(self.post("/api/team/settings", settings).status_code, 401)
+        self.assertFalse(self.state()["team"]["allow_member_submit"])
+
+        with patch.object(self.upstream, "import_cookies", create=True,
+                          side_effect=lambda cookie: setattr(self.upstream, "authenticated", True)):
+            connected = self.ok(self.post("/api/connect", {"cookie": "fixture=value"}))
+        self.assertTrue(connected["permissions"]["configure_member_submit"])
+        self.upstream.set_status("vp", "unavailable")
+        self.assertEqual(self.post("/api/team/settings", settings).status_code, 409)
+        self.upstream.set_status("vp", "unregistered")
+        enabled = self.ok(self.post("/api/team/settings", settings))
+        self.assertTrue(enabled["team"]["allow_member_submit"])
+
+    def test_changed_schedule_does_not_lock_member_submit_before_actual_start(self):
+        self.member()
+        first_start = self.now + 60
+        self.upstream.set_status("official", "scheduled", started_at=first_start)
+        scheduled = self.ok(self.post("/api/mode", {"mode": "official"}))
+        self.assertTrue(scheduled["permissions"]["configure_member_submit"])
+
+        self.now = first_start + 5
+        new_start = self.now + 300
+        self.upstream.set_status("official", "scheduled", started_at=new_start)
+        enabled = self.ok(self.post("/api/team/settings", {"allow_member_submit": True}))
+        self.assertTrue(enabled["team"]["allow_member_submit"])
+        self.now = new_start + 5
+        self.upstream.set_status("official", "unregistered")
+        disabled = self.ok(self.post("/api/team/settings", {"allow_member_submit": False}))
+        self.assertFalse(disabled["team"]["allow_member_submit"])
+
     def test_submission_aborts_if_upstream_account_changes_during_problem_fetch(self):
         original = self.start()["run"]
         original_problem = self.upstream.problem
