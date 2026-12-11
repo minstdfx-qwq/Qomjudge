@@ -10,7 +10,9 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py ccpc.py cli_auth.py qoj.py participation.py results.py submission_data.py storage.py demo.py downloads.py teams.py printing.py statements.py joint_entry.py joint_vp.py ./
+COPY app.py ccpc.py cli_auth.py demo.py downloads.py external_submissions.py joint_entry.py joint_vp.py \
+     participation.py printing.py qoj.py rankland.py results.py scheduled_vp.py statements.py \
+     storage.py submission_data.py teams.py xcpcio.py ./
 COPY --from=frontend /build/frontend-dist ./static
 RUN useradd --uid 10001 --create-home vp && mkdir -p /app/.data && chown vp:vp /app/.data
 USER vp
